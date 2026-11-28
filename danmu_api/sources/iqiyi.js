@@ -1,11 +1,12 @@
 import BaseSource from './base.js';
 import { log } from "../utils/log-util.js";
 import { buildQueryString, httpGet} from "../utils/http-util.js";
-import { printFirst200Chars, titleMatches } from "../utils/common-util.js";
-import { md5, convertToAsciiSum } from "../utils/codec-util.js";
+import { printFirst200Chars, titleMatches, normalizeTitleForMatch, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle, extractEpisodeNumberFromTitle, extractAnimeTitle } from "../utils/common-util.js";
+import { md5, convertToAsciiSum, decodeHtmlEntities, base64ToBytes, decompressBrotli, utf8BytesToString } from "../utils/codec-util.js";
 import { generateValidStartDate } from "../utils/time-util.js";
 import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
 import { globals } from '../configs/globals.js';
+import { SegmentListResponse } from '../models/dandan-model.js';
 
 // =====================
 // 获取爱奇艺弹幕
@@ -23,7 +24,7 @@ export default class IqiyiSource extends BaseSource {
    */
   async search(keyword) {
     try {
-      log("info", `[iQiyi] 开始搜索: ${keyword}`);
+      log("info", `[iqiyi] 开始搜索: ${keyword}`);
 
       // 使用桌面版 API 搜索
       const params = {
@@ -55,24 +56,44 @@ export default class IqiyiSource extends BaseSource {
       const queryString = buildQueryString(params);
       const url = `https://mesh.if.iqiyi.com/portal/lw/search/homePageV3?${queryString}`;
 
-      const response = await httpGet(url, {
-        headers: {
-          'accept': '*/*',
-          'origin': 'https://www.iqiyi.com',
-          'referer': 'https://www.iqiyi.com/',
-          'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        }
-      });
+      const doSearch = async (bypassCache = false) => {
+        const resp = await httpGet(url, {
+          headers: {
+            'accept': '*/*',
+            'origin': 'https://www.iqiyi.com',
+            'referer': 'https://www.iqiyi.com/',
+            'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+          },
+          bypassCache
+        });
+        if (!resp || !resp.data) return null;
+        return typeof resp.data === "string" ? JSON.parse(resp.data) : resp.data;
+      };
 
-      if (!response || !response.data) {
-        log("info", "[iQiyi] 搜索响应为空");
+      // 搜索接口风控时延迟重试，最多重试三次
+      const MAX_RETRIES = 3;
+      let data = await doSearch();
+      for (let attempt = 0; attempt < MAX_RETRIES && (!data || data.code === "-1"); attempt++) {
+        const reason = !data ? "搜索响应为空" : `搜索接口风控 (code=${data.code})`;
+        log("info", `[iqiyi] ${reason}，等待 3 秒后重试 (${attempt + 1}/${MAX_RETRIES})`);
+        await new Promise(r => setTimeout(r, 3000));
+        data = await doSearch(true);
+      }
+
+      if (!data) {
+        log("info", "[iqiyi] 搜索响应为空");
         return [];
       }
 
-      const data = typeof response.data === "string" ? JSON.parse(response.data) : response.data;
+      if (data.code === "-1") {
+        log("info", "[iqiyi] 搜索接口风控 (code=-1)，重试后仍失败");
+        log("info", `[iqiyi] 搜索原始数据: ${JSON.stringify(data)}`);
+        return [];
+      }
 
       if (!data.data || !data.data.templates) {
-        log("info", "[iQiyi] 搜索无结果");
+        log("info", "[iqiyi] 搜索无结果");
+        log("info", `[iqiyi] 搜索原始数据: ${JSON.stringify(data)}`);
         return [];
       }
 
@@ -85,12 +106,12 @@ export default class IqiyiSource extends BaseSource {
 
         // 优先处理意图卡片 (template 112)
         if (template.template === 112 && template.intentAlbumInfos) {
-          log("debug", `[iQiyi] 找到意图卡片 (template 112)，处理 ${template.intentAlbumInfos.length} 个结果`);
+          log("info", `[iqiyi] 找到意图卡片 (template 112)，处理 ${template.intentAlbumInfos.length} 个结果`);
           albumsToProcess = template.intentAlbumInfos;
         }
         // 然后处理普通结果卡片
         else if ([101, 102, 103].includes(template.template) && template.albumInfo) {
-          log("debug", `[iQiyi] 找到普通结果卡片 (template ${template.template})`);
+          log("info", `[iqiyi] 找到普通结果卡片 (template ${template.template})`);
           albumsToProcess = [template.albumInfo];
         }
 
@@ -102,11 +123,11 @@ export default class IqiyiSource extends BaseSource {
         }
       }
 
-      log("info", `[iQiyi] 搜索找到 ${results.length} 个有效结果`);
+      log("info", `[iqiyi] 搜索找到 ${results.length} 个有效结果`);
       return results;
 
     } catch (error) {
-      log("error", "[iQiyi] 搜索出错:", error.message);
+      log("error", "[iqiyi] 搜索出错:", error.message);
       return [];
     }
   }
@@ -124,7 +145,7 @@ export default class IqiyiSource extends BaseSource {
 
     // 过滤外站付费播放
     if (album.btnText === '外站付费播放') {
-      log("debug", `[iQiyi] 过滤掉外站付费播放内容: ${album.title}`);
+      log("info", `[iqiyi] 过滤掉外站付费播放内容: ${album.title}`);
       return null;
     }
 
@@ -147,21 +168,40 @@ export default class IqiyiSource extends BaseSource {
       return null;
     }
 
+    // 提取 3D 与 2D 属性标签并追加至媒体类型
+    let is3D = false;
+    let is2D = false;
+    if (album.metaTags && Array.isArray(album.metaTags)) {
+        album.metaTags.forEach(tag => {
+            if (tag.name === '3D') is3D = true;
+            if (tag.name === '2D') is2D = true;
+        });
+    }
+    if (album.baseTags && Array.isArray(album.baseTags)) {
+        album.baseTags.forEach(tag => {
+            if (tag.value === '3D') is3D = true;
+            if (tag.value === '2D') is2D = true;
+        });
+    }
+    if (is3D) {
+        mediaType = "3D" + mediaType;
+    } else if (is2D) {
+        mediaType = "2D" + mediaType;
+    }
+
     // 电影类型：使用 qipuId 作为 mediaId
-    if (mediaType === "电影") {
+    if (mediaType.includes("电影")) {
       const qipuId = album.qipuId || album.playQipuId;
       if (!qipuId) {
-        log("debug", `[iQiyi] 电影缺少 qipuId: ${album.title}`);
+        log("info", `[iqiyi] 电影缺少 qipuId: ${album.title}`);
         return null;
       }
 
-      // 提取年份
+      // 提取年份（普通结果卡片在 year 字段，意图聚合卡片 template 112 无 year 字段，年份在 superscript 角标）
       let year = null;
-      if (album.year) {
-        const yearStr = album.year.value || album.year.name;
-        if (yearStr && typeof yearStr === 'string' && yearStr.length === 4 && /^\d{4}$/.test(yearStr)) {
-          year = parseInt(yearStr);
-        }
+      const yearStr = (album.year && (album.year.value || album.year.name)) || album.superscript;
+      if (yearStr && typeof yearStr === 'string' && /^\d{4}$/.test(yearStr)) {
+        year = parseInt(yearStr);
       }
 
       // 清理标题
@@ -182,24 +222,22 @@ export default class IqiyiSource extends BaseSource {
     // 非电影类型：从 pageUrl 提取 link_id
     const url = album.pageUrl;
     if (!url) {
-      log("debug", `[iQiyi] 非电影内容缺少 pageUrl: ${album.title}`);
+      log("info", `[iqiyi] 非电影内容缺少 pageUrl: ${album.title}`);
       return null;
     }
 
     const linkIdMatch = url.match(/v_(\w+?)\.html/);
     if (!linkIdMatch) {
-      log("debug", `[iQiyi] 无法从 pageUrl 提取 link_id: ${url}`);
+      log("info", `[iqiyi] 无法从 pageUrl 提取 link_id: ${url}`);
       return null;
     }
     const linkId = linkIdMatch[1];
 
-    // 提取年份
+    // 提取年份（普通结果卡片在 year 字段，意图聚合卡片 template 112 无 year 字段，年份在 superscript 角标）
     let year = null;
-    if (album.year) {
-      const yearStr = album.year.value || album.year.name;
-      if (yearStr && typeof yearStr === 'string' && yearStr.length === 4 && /^\d{4}$/.test(yearStr)) {
-        year = parseInt(yearStr);
-      }
+    const yearStr = (album.year && (album.year.value || album.year.name)) || album.superscript;
+    if (yearStr && typeof yearStr === 'string' && /^\d{4}$/.test(yearStr)) {
+      year = parseInt(yearStr);
     }
 
     // 提取分集数
@@ -236,25 +274,27 @@ export default class IqiyiSource extends BaseSource {
   /**
    * 获取分集列表
    * @param {string} id - 视频 ID (link_id 或 movie_qipuId)
+   * @param {number|null} querySeason - 目标季，指定时只获取该季分集
+   * @param {Map|null} seasonAlbumCache - 跨多次调用共享的分季组数据缓存，避免同一分季组重复请求
    * @returns {Promise<Array>} 分集列表
    */
-  async getEpisodes(id) {
+  async getEpisodes(id, querySeason = null, seasonAlbumCache = null) {
     try {
-      log("info", `[iQiyi] 获取分集列表: media_id=${id}`);
+      log("info", `[iqiyi] 获取分集列表: media_id=${id}`);
 
       // 检查是否是电影类型（以 movie_ 开头）
       if (id.startsWith('movie_')) {
         const qipuId = id.substring(6); // 移除 "movie_" 前缀
-        log("info", `[iQiyi] 电影类型，调用 base_info API 获取视频ID: qipuId=${qipuId}`);
+        log("info", `[iqiyi] 电影类型，调用 base_info API 获取视频ID: qipuId=${qipuId}`);
 
         // 调用 base_info API 获取电影详情
         const videoId = await this._getMovieVideoId(qipuId);
         if (!videoId) {
-          log("error", `[iQiyi] 无法获取电影的视频ID: qipuId=${qipuId}`);
+          log("error", `[iqiyi] 无法获取电影的视频ID: qipuId=${qipuId}`);
           return [];
         }
 
-        log("info", `[iQiyi] 电影视频ID: ${videoId}`);
+        log("info", `[iqiyi] 电影视频ID: ${videoId}`);
         return [{
           id: videoId,
           title: "正片",
@@ -263,56 +303,15 @@ export default class IqiyiSource extends BaseSource {
         }];
       }
 
-      // 第一步：将 video_id 转换为 entity_id
+      // 将 video_id 转换为 entity_id
       const entityId = /^\d+$/.test(id) ? id : this._videoIdToEntityId(id);
       if (!entityId) {
-        log("error", `[iQiyi] 无法将 media_id '${id}' 转换为 entity_id`);
+        log("error", `[iqiyi] 无法将 media_id '${id}' 转换为 entity_id`);
         return [];
       }
 
-      // 第二步：构建 API 请求参数
-      const params = {
-        entity_id: entityId,
-        device_id: 'qd5fwuaj4hunxxdgzwkcqmefeb3ww5hx',
-        auth_cookie: '',
-        user_id: '0',
-        vip_type: '-1',
-        vip_status: '0',
-        conduit_id: '',
-        pcv: '13.082.22866',
-        app_version: '13.082.22866',
-        ext: '',
-        app_mode: 'standard',
-        scale: '100',
-        timestamp: String(Date.now()),
-        src: 'pca_tvg',
-        os: '',
-        ad_ext: '{"r":"2.2.0-ares6-pure"}'
-      };
-
-      // 生成签名
-      params.sign = this._createSign(params);
-
-      // 第三步：请求 API
-      const queryString = buildQueryString(params);
-      const url = `https://www.iqiyi.com/prelw/tvg/v2/lw/base_info?${queryString}`;
-
-      const response = await httpGet(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          'Referer': 'https://www.iqiyi.com/'
-        }
-      });
-
-      if (!response || !response.data) {
-        log("error", "[iQiyi] 获取分集响应为空");
-        return [];
-      }
-
-      const data = typeof response.data === "string" ? JSON.parse(response.data) : response.data;
-
-      if (data.status_code !== 0 || !data.data || !data.data.template) {
-        log("error", `[iQiyi] API 返回错误，status_code: ${data.status_code}`);
+      const data = await this._fetchBaseInfoData(entityId);
+      if (!data || data.status_code !== 0 || !data.data || !data.data.template) {
         return [];
       }
 
@@ -321,21 +320,22 @@ export default class IqiyiSource extends BaseSource {
       const tabs = data.data.template.tabs || [];
 
       if (tabs.length === 0) {
-        log("info", "[iQiyi] 未找到分集标签页");
+        log("info", "[iqiyi] 未找到分集标签页");
         return [];
       }
 
       const blocks = tabs[0].blocks || [];
       let foundEpisodes = false;
+      const fetchedSeasons = seasonAlbumCache || new Map();
 
       for (const block of blocks) {
         // 查找 video_list 类型的块（新版API）
         if (block.bk_type === "video_list" && block.data?.data) {
-          log("debug", `[iQiyi] 找到 video_list 类型的分集数据块, bk_id: ${block.bk_id}`);
+          log("info", `[iqiyi] 找到 video_list 类型的分集数据块, bk_id: ${block.bk_id}`);
 
           // 检查是否是分集选择器块
           if (!block.tag || !block.tag.includes("episodes")) {
-            log("debug", `[iQiyi] 跳过非分集块: ${block.bk_id}`);
+            log("info", `[iqiyi] 跳过非分集块: ${block.bk_id}`);
             continue;
           }
 
@@ -343,7 +343,7 @@ export default class IqiyiSource extends BaseSource {
 
           const dataGroups = block.data.data;
           if (!Array.isArray(dataGroups)) {
-            log("warn", "[iQiyi] data.data 不是数组，跳过此块");
+            log("warn", "[iqiyi] data.data 不是数组，跳过此块");
             continue;
           }
 
@@ -359,107 +359,246 @@ export default class IqiyiSource extends BaseSource {
                 // 只处理正片内容 (content_type === 1)
                 if (epData.content_type !== 1) continue;
 
-                const playUrl = epData.play_url || "";
-                const tvidMatch = playUrl.match(/tvid=(\d+)/);
-                if (!tvidMatch) continue;
-
-                const tvid = tvidMatch[1];
-                let title = epData.short_display_name || epData.title || "未知分集";
-                const subtitle = epData.subtitle;
-                if (subtitle && !title.includes(subtitle)) {
-                  title = `${title} ${subtitle}`;
-                }
-
-                const order = epData.album_order;
-                const pageUrl = epData.page_url;
-
-                if (tvid && title && pageUrl) {
-                  allEpisodes.push({
-                    id: tvid,
-                    title: title,
-                    order: order !== undefined ? order : allEpisodes.length,
-                    link: pageUrl
-                  });
-                }
+                const episode = this._buildEpisodeEntry(epData);
+                if (episode) allEpisodes.push(episode);
               }
             }
           }
         }
         // 兼容旧版 API 的 album_episodes 类型
         else if (block.bk_type === "album_episodes" && block.data?.data) {
-          log("debug", "[iQiyi] 找到 album_episodes 类型的分集数据块");
+          log("info", "[iqiyi] 找到 album_episodes 类型的分集数据块");
           foundEpisodes = true;
 
           const episodeGroups = block.data.data;
-          for (const group of episodeGroups) {
-            let videosData = group.videos;
+          // 分季组里条目自身的分季组以对象形式内联返回，其余分季组只给出 URL；
+          // 只取选中的分季组，避免同一批分集被合并进多个搜索结果
+          const selectedGroup = this._selectSeasonGroup(episodeGroups, querySeason);
+          if (!selectedGroup) continue;
 
-            // 如果 videos 是 URL，需要额外请求
-            if (typeof videosData === 'string') {
-              log("info", `[iQiyi] 发现分季URL，正在获取: ${videosData}`);
-              try {
+          let videosData = selectedGroup.videos;
+
+          // 分季组数据是 URL 时需额外请求；以 album_id 为键复用已获取或正在获取的请求，
+          // 避免同一次搜索内同一分季组被重复请求
+          if (typeof videosData === 'string') {
+            const albumIdKey = selectedGroup.entity_id
+              ? String(selectedGroup.entity_id)
+              : (videosData.match(/album_id=(\d+)/)?.[1] || videosData);
+            let seasonPromise = fetchedSeasons.get(albumIdKey);
+            if (!seasonPromise) {
+              seasonPromise = (async () => {
+                log("info", `[iqiyi] 发现分季组URL，正在获取: ${videosData}`);
                 const seasonResponse = await httpGet(videosData);
-                videosData = typeof seasonResponse.data === "string" ? JSON.parse(seasonResponse.data) : seasonResponse.data;
-              } catch (error) {
-                log("error", `[iQiyi] 获取分季数据失败: ${error.message}`);
-                continue;
-              }
+                return typeof seasonResponse.data === "string" ? JSON.parse(seasonResponse.data) : seasonResponse.data;
+              })();
+              fetchedSeasons.set(albumIdKey, seasonPromise);
+            } else {
+              log("info", `[iqiyi] 分季组URL已获取过，跳过重复请求: ${albumIdKey}`);
             }
-
-            // 处理分页数据
-            if (videosData && typeof videosData === 'object' && videosData.feature_paged) {
-              for (const pageKey in videosData.feature_paged) {
-                const pagedList = videosData.feature_paged[pageKey];
-                for (const epData of pagedList) {
-                  if (epData.content_type !== 1) continue;
-
-                  const playUrl = epData.play_url || "";
-                  const tvidMatch = playUrl.match(/tvid=(\d+)/);
-                  if (!tvidMatch) continue;
-
-                  const tvid = tvidMatch[1];
-                  let title = epData.short_display_name || epData.title || "未知分集";
-                  const subtitle = epData.subtitle;
-                  if (subtitle && !title.includes(subtitle)) {
-                    title = `${title} ${subtitle}`;
-                  }
-
-                  const order = epData.album_order;
-                  const pageUrl = epData.page_url;
-
-                  if (tvid && title && order && pageUrl) {
-                    allEpisodes.push({
-                      id: tvid,
-                      title: title,
-                      order: order,
-                      link: pageUrl
-                    });
-                  }
-                }
-              }
+            try {
+              videosData = await seasonPromise;
+            } catch (error) {
+              fetchedSeasons.delete(albumIdKey);
+              log("error", `[iqiyi] 获取分季组数据失败: ${error.message}`);
+              continue;
             }
+          }
+
+          // 处理该分季组的分集数据
+          for (const epData of this._collectSeasonEpisodes(videosData)) {
+            if (epData.content_type !== 1) continue;
+
+            const episode = this._buildEpisodeEntry(epData);
+            if (episode) allEpisodes.push(episode);
           }
         }
       }
 
       if (!foundEpisodes) {
-        log("info", "[iQiyi] 未找到分集数据块");
+        log("info", "[iqiyi] 未找到分集数据块");
         return [];
       }
 
-      // 去重并排序
+      // 去重
       const uniqueEpisodes = Array.from(
         new Map(allEpisodes.map(ep => [ep.id, ep])).values()
       );
-      uniqueEpisodes.sort((a, b) => a.order - b.order);
 
-      log("info", `[iQiyi] 成功获取 ${uniqueEpisodes.length} 个分集`);
+      // album_order 只有在整张专辑都给出且取值互不重复时才构成集号序列；
+      // 未声明集号顺序的专辑该字段恒为 0，把同一期拆成多段发布的专辑该字段恒为同一值
+      const declaresEpisodeOrder = uniqueEpisodes.every(ep => ep.order !== null)
+        && new Set(uniqueEpisodes.map(ep => ep.order)).size === uniqueEpisodes.length;
+      if (declaresEpisodeOrder) {
+        uniqueEpisodes.sort((a, b) => a.order - b.order);
+      } else {
+        // 该字段不构成集号序列，按未提供集号处理并保持接口返回顺序
+        for (const episode of uniqueEpisodes) episode.order = null;
+      }
+
+      log("info", `[iqiyi] 成功获取 ${uniqueEpisodes.length} 个分集`);
       return uniqueEpisodes;
 
     } catch (error) {
-      log("error", "[iQiyi] 获取分集出错:", error.message);
+      log("error", "[iqiyi] 获取分集出错:", error.message);
       return [];
     }
+  }
+
+  /**
+   * 请求分集列表接口并解析响应，接口返回空响应或结构残缺时最多重试两次
+   * @param {string} entityId - 实体 id
+   * @returns {Promise<Object|null>} 解析后的响应数据，失败返回 null
+   */
+  async _fetchBaseInfoData(entityId) {
+    const params = {
+      entity_id: entityId,
+      device_id: 'qd5fwuaj4hunxxdgzwkcqmefeb3ww5hx',
+      auth_cookie: '',
+      user_id: '0',
+      vip_type: '-1',
+      vip_status: '0',
+      conduit_id: '',
+      pcv: '13.082.22866',
+      app_version: '13.082.22866',
+      ext: '',
+      app_mode: 'standard',
+      scale: '100',
+      timestamp: String(Date.now()),
+      src: 'pca_tvg',
+      os: '',
+      ad_ext: '{"r":"2.2.0-ares6-pure"}'
+    };
+    params.sign = this._createSign(params);
+
+    const queryString = buildQueryString(params);
+    const url = `https://www.iqiyi.com/prelw/tvg/v2/lw/base_info?${queryString}`;
+
+    // base_info 接口可能返回空响应或结构残缺的响应，此处最多重试两次再放弃
+    const MAX_EPISODE_RETRIES = 2;
+    const fetchEpisodeData = async (bypassCache = false) => {
+      try {
+        const resp = await httpGet(url, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Referer': 'https://www.iqiyi.com/'
+          },
+          bypassCache
+        });
+        if (!resp || !resp.data) return null;
+        return typeof resp.data === "string" ? JSON.parse(resp.data) : resp.data;
+      } catch (error) {
+        log("error", `[iqiyi] 获取分集列表请求失败: ${error.message}`);
+        return null;
+      }
+    };
+
+    let data = await fetchEpisodeData();
+    for (let attempt = 0; attempt < MAX_EPISODE_RETRIES && (!data || data.status_code !== 0 || !data.data || !data.data.template); attempt++) {
+      log("info", `[iqiyi] 分集接口返回异常${data ? ` (status_code: ${data.status_code})` : " (响应为空或解析失败)"}，等待 3 秒后重试 (${attempt + 1}/${MAX_EPISODE_RETRIES})`);
+      await new Promise(r => setTimeout(r, 3000));
+      data = await fetchEpisodeData(true);
+    }
+
+    if (!data || data.status_code !== 0 || !data.data || !data.data.template) {
+      log("error", `[iqiyi] 获取分集列表失败: ${data ? `status_code: ${data.status_code}` : "响应为空或解析失败"}`);
+      return null;
+    }
+    return data;
+  }
+
+  /**
+   * 组装分集标题：取接口的分集名，并在标题末尾补上副标题
+   * @param {object} epData - 分集原始数据
+   * @returns {string} 分集标题
+   */
+  _buildEpisodeTitle(epData) {
+    let title = epData.short_display_name || epData.title || "未知分集";
+    const subtitle = epData.subtitle;
+    if (subtitle && !title.includes(subtitle)) {
+      title = `${title} ${subtitle}`;
+    }
+    return title;
+  }
+
+  /**
+   * 解析接口给出的集号；专辑未声明集号顺序时接口把 album_order 置为 0，
+   * 这类分集没有可用的集数信息，按未提供处理
+   * @param {*} albumOrder - 接口的 album_order
+   * @returns {number|null} 正整数序号，未提供时为 null
+   */
+  _resolveEpisodeOrder(albumOrder) {
+    const order = Number(albumOrder);
+    return Number.isInteger(order) && order > 0 ? order : null;
+  }
+
+  /**
+   * 将接口的分集数据转换为内部分集结构，缺少 tvid 或播放页地址时返回 null
+   * @param {object} epData - 分集原始数据
+   * @returns {{id: string, title: string, order: number|null, link: string}|null} 分集结构
+   */
+  _buildEpisodeEntry(epData) {
+    const tvidMatch = (epData.play_url || "").match(/tvid=(\d+)/);
+    const link = epData.page_url;
+    if (!tvidMatch || !link) return null;
+    return {
+      id: tvidMatch[1],
+      title: this._buildEpisodeTitle(epData),
+      order: this._resolveEpisodeOrder(epData.album_order),
+      link: link
+    };
+  }
+
+  /**
+   * 选择分集分季组：条目自身的分季组以对象形式内联返回，其余分季组只给出 URL，
+   * 同一个专辑的多个分季组属于不同季或不同版本，各自对应一个搜索结果
+   * @param {Array} groups - 分季组数组
+   * @param {number|null} querySeason - 目标季，未指定时为 null
+   * @returns {object|null} 选中的分季组
+   */
+  _selectSeasonGroup(groups, querySeason) {
+    const inlineGroups = groups.filter(group => group.videos && typeof group.videos === 'object');
+    if (querySeason === null) return inlineGroups[0] || null;
+    const seasonOf = (group) => (group.tab_name ? getExplicitSeasonNumber(group.tab_name) : null);
+    return inlineGroups.find(group => seasonOf(group) === querySeason)
+      || groups.find(group => seasonOf(group) === querySeason)
+      || inlineGroups[0]
+      || null;
+  }
+
+  /**
+   * 展开一季的分集数据：分季组数据按集数区间分段返回，分段可以是分集数组，
+   * 也可以是带 data 的对象，分页形式则直接给出分集数组
+   * @param {object} videosData - 分季组数据
+   * @returns {Array} 分集原始数据数组
+   */
+  _collectSeasonEpisodes(videosData) {
+    if (!videosData || typeof videosData !== 'object') return [];
+    if (videosData.feature_paged) return Object.values(videosData.feature_paged).flat();
+    const segments = Array.isArray(videosData.data?.videos)
+      ? videosData.data.videos
+      : Object.values(videosData).filter(value => value && typeof value === 'object' && Array.isArray(value.data));
+    return segments.flatMap(segment => (Array.isArray(segment) ? segment : segment.data));
+  }
+
+  /**
+   * 补齐分集标题缺失的集数，集数置于作品名后面，与接口自带集数的分集保持同一格式；
+   * 接口未提供集号时不补集数，保持标题原样
+   * @param {string} title - 分集标题
+   * @param {string} animeTitle - 所属作品名
+   * @param {number|null} order - 集号
+   * @returns {string} 含集数的分集标题
+   */
+  _ensureEpisodeNumber(title, animeTitle, order) {
+    if (extractEpisodeNumberFromTitle(title) !== null) return title;
+    const episodeNumber = this._resolveEpisodeOrder(order);
+    if (episodeNumber === null) return title;
+    // 作品名去掉年份与类型后缀后再与分集标题比对，避免拼接出来的名字对不上
+    const animeName = extractAnimeTitle(animeTitle || "");
+    const prefix = animeName && title.startsWith(animeName) ? animeName : "";
+    const rest = prefix ? title.slice(prefix.length).trim() : title;
+    return prefix
+      ? `${prefix} 第${episodeNumber}集 ${rest}`.trim()
+      : `第${episodeNumber}集 ${rest}`.trim();
   }
 
   /**
@@ -496,7 +635,7 @@ export default class IqiyiSource extends BaseSource {
       const queryString = buildQueryString(params);
       const url = `https://mesh.if.iqiyi.com/tvg/v2/lw/base_info?${queryString}`;
 
-      log("debug", `[iQiyi] 请求电影详情: ${url}`);
+      log("info", `[iqiyi] 请求电影详情: ${url}`);
 
       const response = await httpGet(url, {
         headers: {
@@ -508,7 +647,7 @@ export default class IqiyiSource extends BaseSource {
       });
 
       if (!response || !response.data) {
-        log("error", "[iQiyi] base_info API 响应为空");
+        log("error", "[iqiyi] base_info API 响应为空");
         return null;
       }
 
@@ -519,13 +658,12 @@ export default class IqiyiSource extends BaseSource {
       if (data.data && data.data.base_data) {
         const baseData = data.data.base_data;
 
-        // 尝试 1: 从 share_url 中提取（最可靠）
+        // 尝试 1: 从 share_url 中提取（旧格式 v_xxx.html）
         if (baseData.share_url) {
           const match = baseData.share_url.match(/v_(\w+)\.html/);
           if (match) {
-            const videoId = match[1];
-            log("info", `[iQiyi] 从 share_url 提取视频ID: ${videoId}`);
-            return videoId;
+            log("info", `[iqiyi] 从 share_url 提取视频ID: ${match[1]}`);
+            return match[1];
           }
         }
 
@@ -533,19 +671,19 @@ export default class IqiyiSource extends BaseSource {
         if (baseData.page_url) {
           const match = baseData.page_url.match(/v_(\w+)\.html/);
           if (match) {
-            const videoId = match[1];
-            log("info", `[iQiyi] 从 page_url 提取视频ID: ${videoId}`);
-            return videoId;
+            log("info", `[iqiyi] 从 page_url 提取视频ID: ${match[1]}`);
+            return match[1];
           }
         }
       }
 
-      log("error", "[iQiyi] base_info API 响应中未找到视频ID");
-      log("debug", `[iQiyi] 响应数据结构: ${JSON.stringify(data).substring(0, 1000)}...`);
-      return null;
+      // 所有尝试均失败，使用 qipuId（entity_id）作为视频ID
+      log("info", `[iqiyi] 响应中未找到 v_xxx 格式视频ID，使用 entity_id: ${qipuId}`);
+      log("info", `[iqiyi] 响应数据结构: ${JSON.stringify(data).substring(0, 1000)}...`);
+      return qipuId;
 
     } catch (error) {
-      log("error", `[iQiyi] 获取电影视频ID时出错: ${error.message}`);
+      log("error", `[iqiyi] 获取电影视频ID时出错: ${error.message}`);
       return null;
     }
   }
@@ -562,7 +700,7 @@ export default class IqiyiSource extends BaseSource {
       const finalResult = xorResult < 900000 ? 100 * (xorResult + 900000) : xorResult;
       return String(finalResult);
     } catch (error) {
-      log("error", `[iQiyi] 将 video_id '${videoId}' 转换为 entity_id 时出错: ${error.message}`);
+      log("error", `[iqiyi] 将 video_id '${videoId}' 转换为 entity_id 时出错: ${error.message}`);
       return null;
     }
   }
@@ -622,35 +760,60 @@ export default class IqiyiSource extends BaseSource {
   }
 
   /**
-   * 处理搜索结果并格式化为 DanDanPlay 格式
-   * @param {Array} sourceAnimes - 搜索结果数组
-   * @param {string} queryTitle - 搜索关键词
-   * @param {Array} curAnimes - 当前动漫列表
-   * @returns {Promise<void>}
+   * 处理搜索结果
+   * @param {Array} sourceAnimes 原始数据
+   * @param {string} queryTitle 关键词
+   * @param {Array} curAnimes 结果池
+   * @param {Map|null} detailStore 详情缓存
+   * @param {number|null} querySeason 目标季度
    */
-  async handleAnimes(sourceAnimes, queryTitle, curAnimes) {
+  async handleAnimes(sourceAnimes, queryTitle, curAnimes, detailStore = null, querySeason = null) {
     const tmpAnimes = [];
 
     // 添加错误处理，确保sourceAnimes是数组
     if (!sourceAnimes || !Array.isArray(sourceAnimes)) {
-      log("error", "[iQiyi] sourceAnimes is not a valid array");
+      log("error", "[iqiyi] sourceAnimes is not a valid array");
       return [];
     }
 
-    const processIqiyiAnimes = await Promise.all(sourceAnimes
-      .filter(s => titleMatches(s.title, queryTitle))
-      .map(async (anime) => {
+    let filteredAnimes = sourceAnimes.filter(s => titleMatches(s.title, queryTitle, querySeason));
+
+    // 提取搜索词中的明确季度信息或使用传入的季度参数
+    const resolvedQuerySeason = querySeason !== null ? querySeason : getExplicitSeasonNumber(queryTitle);
+
+    // 初始列表预过滤机制：若用户指定了季度，优先检查初始结果中是否已包含匹配项
+    if (resolvedQuerySeason !== null) {
+      const firstSeasonTitle = resolvedQuerySeason === 1 ? normalizeTitleForMatch(queryTitle).toLowerCase() : null;
+      const seasonFiltered = filteredAnimes.filter(anime => {
+        const { season } = extractSeasonNumberFromAnimeTitle(anime.title);
+        if (season === resolvedQuerySeason || (resolvedQuerySeason === 1 && season === null)) return true;
+        return firstSeasonTitle && normalizeTitleForMatch(anime.title).toLowerCase() === firstSeasonTitle
+          && getExplicitSeasonNumber(anime.title) === null;
+      });
+
+      // 如果已命中目标，减少详情请求量
+      if (seasonFiltered.length > 0) {
+        filteredAnimes = seasonFiltered;
+        log("info", `[iqiyi] 结果已命中目标季(第${resolvedQuerySeason}季)，跳过非目标季相关请求`);
+      }
+    }
+
+    // 跨多个搜索结果共享分季组数据缓存，避免同一分季组被重复请求
+    const seasonAlbumCache = new Map();
+
+    const processIqiyiAnimes = await Promise.all(filteredAnimes.map(async (anime) => {
         try {
-          const eps = await this.getEpisodes(anime.mediaId);
+          const eps = await this.getEpisodes(anime.mediaId, resolvedQuerySeason, seasonAlbumCache);
 
           // 格式化分集列表
           const links = [];
-          for (const ep of eps) {
+          for (const [index, ep] of eps.entries()) {
             const fullUrl = ep.link || `https://www.iqiyi.com/v_${anime.mediaId}.html`;
             links.push({
-              "name": ep.order.toString(),
+              // 接口未声明集数顺序时按列表位置编号
+              "name": (ep.order ?? index + 1).toString(),
               "url": fullUrl,
-              "title": `【qiyi】 ${ep.title}`
+              "title": `【qiyi】 ${this._ensureEpisodeNumber(ep.title, anime.title, ep.order)}`
             });
           }
 
@@ -671,14 +834,14 @@ export default class IqiyiSource extends BaseSource {
             };
 
             tmpAnimes.push(transformedAnime);
-            addAnime({...transformedAnime, links: links});
+            addAnime({...transformedAnime, links: links}, detailStore);
 
             if (globals.animes.length > globals.MAX_ANIMES) {
               removeEarliestAnime();
             }
           }
         } catch (error) {
-          log("error", `[iQiyi] Error processing anime: ${error.message}`);
+          log("error", `[iqiyi] Error processing anime: ${error.message}`);
         }
       })
     );
@@ -688,23 +851,86 @@ export default class IqiyiSource extends BaseSource {
   }
 
   async getEpisodeDanmu(id) {
-    log("info", "开始从本地请求爱奇艺弹幕...", id);
+    log("info", "[iqiyi] 开始从本地请求爱奇艺弹幕...", id);
+
+    // 获取页面标题
+    let res;
+    try {
+      res = await httpGet(id, {
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+        },
+      });
+    } catch (error) {
+      log("error", "[iqiyi] 请求页面失败:", error);
+      return [];
+    }
+
+    // 使用正则表达式提取 <title> 标签内容
+    const titleMatch = res.data.match(/<title[^>]*>(.*?)<\/title>/i);
+    const title = titleMatch ? titleMatch[1].split("_")[0] : "未知标题";
+    log("info", `[iqiyi] 标题: ${title}`);
+
+    // 获取弹幕分段数据
+    const segmentResult = await this.getEpisodeDanmuSegments(id);
+    if (!segmentResult || !segmentResult.segmentList || segmentResult.segmentList.length === 0) {
+      return [];
+    }
+
+    const segmentList = segmentResult.segmentList;
+    log("info", `[iqiyi] 弹幕分段数量: ${segmentList.length}`);
+
+    // 分批请求弹幕分片，防止长视频一次性 fan-out 数百个上游请求
+    const concurrency = Math.max(1, Number(globals.iqiyiConcurrency) || 100);
+    let contents = [];
+    let fulfilledCount = 0;
+    for (let batchStart = 0; batchStart < segmentList.length; batchStart += concurrency) {
+      const batch = segmentList.slice(batchStart, batchStart + concurrency);
+      const batchResults = await Promise.allSettled(
+        batch.map(segment => this.getEpisodeSegmentDanmu(segment, { throwOnError: true }))
+      );
+
+      for (let batchIndex = 0; batchIndex < batch.length; batchIndex++) {
+        const result = batchResults[batchIndex];
+        const segment = batch[batchIndex];
+        const segmentIndex = batchStart + batchIndex + 1;
+        if (result.status === "fulfilled") {
+          fulfilledCount++;
+          contents.push(...result.value);
+        } else {
+          log("warn", `[iqiyi] 第 ${segmentIndex} 个分片请求失败: ${result.reason?.message || result.reason}（${segment.segment_start}-${segment.segment_end}s）`);
+        }
+      }
+    }
+    log("info", `[iqiyi] 分段下载完成: ${fulfilledCount}/${segmentList.length}` + (fulfilledCount < segmentList.length ? `，失败 ${segmentList.length - fulfilledCount} 段` : ""));
+
+    printFirst200Chars(contents);
+
+    return contents;
+  }
+
+  async getEpisodeDanmuSegments(id) {
+    log("info", "[iqiyi] 获取爱奇艺视频弹幕分段列表...", id);
 
     // 弹幕 API 基础地址
     const api_decode_base = "https://pcw-api.iq.com/api/decode/";
     const api_video_info = "https://pcw-api.iqiyi.com/video/video/baseinfo/";
-    const api_danmaku_base = "https://cmts.iqiyi.com/bullet/";
 
     // 解析 URL 获取 tvid
-    let tvid;
+    let tvid, originalTvid;
     try {
       const idMatch = id.match(/v_(\w+)/);
       if (!idMatch) {
-        log("error", "无法从 URL 中提取 tvid");
-        return [];
+        log("error", "[iqiyi] 无法从 URL 中提取 tvid");
+        return new SegmentListResponse({
+          "type": "qiyi",
+          "segmentList": []
+        });
       }
       tvid = idMatch[1];
-      log("info", `tvid: ${tvid}`);
+      log("info", `[iqiyi] tvid: ${tvid}`);
+      originalTvid = tvid; // 保存原始 tvid，用于解码失败回退
 
       // 获取 tvid 的解码信息
       const decodeUrl = `${api_decode_base}${tvid}?platformId=3&modeCode=intl&langCode=sg`;
@@ -716,14 +942,17 @@ export default class IqiyiSource extends BaseSource {
       });
       const data = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
       tvid = data.data.toString();
-      log("info", `解码后 tvid: ${tvid}`);
+      log("info", `[iqiyi] 解码后 tvid: ${tvid}`);
     } catch (error) {
-      log("error", "请求解码信息失败:", error);
-      return [];
+      log("error", "[iqiyi] 请求解码信息失败:", error);
+      return new SegmentListResponse({
+        "type": "qiyi",
+        "segmentList": []
+      });
     }
 
     // 获取视频基础信息
-    let title, duration, albumid, categoryid;
+    let duration;
     try {
       const videoInfoUrl = `${api_video_info}${tvid}`;
       const res = await httpGet(videoInfoUrl, {
@@ -734,83 +963,222 @@ export default class IqiyiSource extends BaseSource {
       });
       const data = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
       const videoInfo = data.data;
-      title = videoInfo.name || videoInfo.tvName || "未知标题";
-      duration = videoInfo.durationSec;
-      albumid = videoInfo.albumId;
-      categoryid = videoInfo.channelId || videoInfo.categoryId;
-      log("info", `标题: ${title}, 时长: ${duration}`);
+      duration = Number(videoInfo.durationSec) || 0;
+      if (videoInfo.displayBarrage === false) {
+        log("info", "[iqiyi] 爱奇艺视频未开启弹幕");
+        return new SegmentListResponse({
+          "type": "qiyi",
+          "duration": duration,
+          "segmentList": []
+        });
+      }
+      log("info", `[iqiyi] 时长: ${duration}`);
     } catch (error) {
-      log("error", "请求视频基础信息失败:", error);
-      return [];
+      log("error", "[iqiyi] 请求视频基础信息失败:", error);
     }
 
-    // 计算弹幕分段数量（每5分钟一个分段）
-    const page = Math.ceil(duration / (60 * 5));
-    log("info", `弹幕分段数量: ${page}`);
-
-    // 构建弹幕请求
-    const promises = [];
-    for (let i = 0; i < page; i++) {
-      const params = {
-          rn: "0.0123456789123456",
-          business: "danmu",
-          is_iqiyi: "true",
-          is_video_page: "true",
-          tvid: tvid,
-          albumid: albumid,
-          categoryid: categoryid,
-          qypid: "01010021010000000000",
-      };
-      let queryParams = buildQueryString(params);
-      const api_url = `${api_danmaku_base}${tvid.slice(-4, -2)}/${tvid.slice(-2)}/${tvid}_300_${i + 1}.z?${queryParams.toString()}`;
-      promises.push(
-          httpGet(api_url, {
-            headers: {
-              "Accpet-Encoding": "gzip",
-              "Content-Type": "application/xml",
-              "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
-            },
-            zlibMode: true,
-            retries: 1,
-          })
-      );
+    // decode API 输出的 tvid 无效时（duration=0 或请求失败），用原始 tvid 重试
+    if (!duration && originalTvid && originalTvid !== tvid) {
+      log("info", `[iqiyi] decode 后 tvid 无效，用原始 tvid 重试: ${originalTvid}`);
+      try {
+        const retryUrl = `${api_video_info}${originalTvid}`;
+        const retryRes = await httpGet(retryUrl, {
+          headers: {
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+          },
+          bypassCache: true
+        });
+        const retryData = typeof retryRes.data === "string" ? JSON.parse(retryRes.data) : retryRes.data;
+        const retryDuration = Number(retryData.data.durationSec) || 0;
+        if (retryDuration > 0) {
+          tvid = originalTvid;
+          duration = retryDuration;
+          log("info", `[iqiyi] 原始 tvid 有效，时长: ${duration}`);
+        }
+      } catch (retryError) {
+        log("error", "[iqiyi] 原始 tvid 重试也失败:", retryError);
+      }
     }
-
-    // 提取 XML 标签内容的辅助函数
-    function extract(xml, tag) {
-        const reg = new RegExp(`<${tag}>(.*?)</${tag}>`, "g");
-        const res = xml.match(reg)?.map((x) => x.substring(tag.length + 2, x.length - tag.length - 3));
-        return res || [];
-    }
-
-    // 解析弹幕数据
-    let contents = [];
-    try {
-      const results = await Promise.allSettled(promises);
-      const datas = results
-          .filter((result) => result.status === "fulfilled")
-          .map((result) => result.value);
-
-      datas.forEach(data => {
-        const xml = data.data;
-        const danmaku = extract(xml, "content");
-        const showTime = extract(xml, "showTime");
-        const color = extract(xml, "color");
-
-        contents.push(...danmaku.map((content, i) => ({
-          content,
-          showTime: showTime[i],
-          color: color[i],
-        })));
+    if (!duration) {
+      return new SegmentListResponse({
+        "type": "qiyi",
+        "segmentList": []
       });
-    } catch (error) {
-        log("error", "解析弹幕数据失败:", error);
-        return [];
     }
 
-    printFirst200Chars(contents);
+    // 当前爱奇艺弹幕分片按 60 秒切片，并使用 md5 后缀校验。
+    const segmentDuration = 60;
+    const page = Math.ceil(duration / segmentDuration);
+    log("info", `[iqiyi] 弹幕分段数量: ${page}`);
+
+    // 构建分段列表
+    const segmentList = [];
+    const paddedTvid = `0000${tvid}`;
+    const bulletPath = `${paddedTvid.slice(-4, -2)}/${paddedTvid.slice(-2)}`;
+    for (let i = 0; i < page; i++) {
+      const pageNo = i + 1;
+      const sign = md5(`${tvid}_${segmentDuration}_${pageNo}cbzuw1259a`).slice(-8);
+      const api_url = `https://cmts.iqiyi.com/bullet/${bulletPath}/${tvid}_${segmentDuration}_${pageNo}_${sign}.br`;
+      segmentList.push({
+        "type": "qiyi",
+        "segment_start": i * segmentDuration,
+        "segment_end": Math.min((i + 1) * segmentDuration, duration),
+        "url": api_url
+      });
+    }
+
+    return new SegmentListResponse({
+      "type": "qiyi",
+      "duration": duration,
+      "segmentList": segmentList
+    });
+  }
+
+  async getEpisodeSegmentDanmu(segment, options = {}) {
+    try {
+      const response = await httpGet(segment.url, {
+        headers: {
+          "Accept-Encoding": "br",
+          "Content-Type": "application/octet-stream",
+          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+        },
+        base64Data: true,
+        validStatusCodes: [404],
+        retries: 1,
+      });
+
+      if (!response || response.status === 404 || !response.data) {
+        return [];
+      }
+
+      const compressed = base64ToBytes(response.data);
+      const payload = await this._decompressBrotli(compressed);
+
+      if (payload[0] === 60) {
+        return this._parseIqiyiXmlDanmu(utf8BytesToString(payload));
+      }
+
+      return this._parseIqiyiProtoDanmu(payload);
+    } catch (error) {
+      log("error", "[iqiyi] 请求分片弹幕失败:", error);
+      if (options.throwOnError) throw error;
+      return []; // 分片接口保持吞异常返回空数组；整集路径传 throwOnError 以便统计失败分片
+    }
+  }
+
+  async _decompressBrotli(bytes) {
+    return decompressBrotli(bytes);
+  }
+
+  _parseIqiyiXmlDanmu(xml) {
+    function extract(tag) {
+      const reg = new RegExp(`<${tag}>(.*?)</${tag}>`, "g");
+      return xml.match(reg)?.map((x) => x.substring(tag.length + 2, x.length - tag.length - 3)) || [];
+    }
+
+    const danmaku = extract("content");
+    const showTime = extract("showTime");
+    const color = extract("color");
+    const like = extract("likeCount");
+
+    return danmaku.map((content, i) => ({
+      content,
+      showTime: showTime[i],
+      color: color[i],
+      like: parseInt(like[i], 10) || 0,
+    }));
+  }
+
+  _parseIqiyiProtoDanmu(bytes) {
+    const contents = [];
+    const fields = this._parseIqiyiProtoFields(bytes);
+
+    for (const field of fields) {
+      if (field.number !== 6 || !field.bytes) continue;
+
+      const danmuBlock = this._parseIqiyiProtoFields(field.bytes);
+      const blockShowTime = this._getIqiyiProtoString(danmuBlock, 1);
+
+      for (const itemField of danmuBlock) {
+        if (itemField.number !== 2 || !itemField.bytes) continue;
+
+        const item = this._parseIqiyiProtoFields(itemField.bytes);
+        const content = this._getIqiyiProtoString(item, 2);
+        if (!content) continue;
+
+        contents.push({
+          content,
+          showTime: this._getIqiyiProtoString(item, 6) || blockShowTime || "0",
+          color: this._getIqiyiProtoString(item, 8) || "ffffff",
+          like: parseInt(this._getIqiyiProtoString(item, 14), 10) || 0,
+        });
+      }
+    }
 
     return contents;
+  }
+
+  _parseIqiyiProtoFields(bytes) {
+    const fields = [];
+    let offset = 0;
+
+    while (offset < bytes.length) {
+      const keyResult = this._readIqiyiVarint(bytes, offset);
+      const key = keyResult.value;
+      offset = keyResult.offset;
+
+      const number = Number(key >> 3n);
+      const wireType = Number(key & 7n);
+      if (number === 0) break;
+
+      if (wireType === 0) {
+        const valueResult = this._readIqiyiVarint(bytes, offset);
+        fields.push({ number, wireType, value: valueResult.value.toString() });
+        offset = valueResult.offset;
+      } else if (wireType === 1) {
+        fields.push({ number, wireType });
+        offset += 8;
+      } else if (wireType === 2) {
+        const lengthResult = this._readIqiyiVarint(bytes, offset);
+        const length = Number(lengthResult.value);
+        offset = lengthResult.offset;
+        const end = offset + length;
+        if (end > bytes.length) break;
+
+        const raw = bytes.subarray(offset, end);
+        fields.push({ number, wireType, bytes: raw, value: utf8BytesToString(raw) });
+        offset = end;
+      } else if (wireType === 5) {
+        fields.push({ number, wireType });
+        offset += 4;
+      } else {
+        break;
+      }
+    }
+
+    return fields;
+  }
+
+  _readIqiyiVarint(bytes, offset) {
+    let value = 0n;
+    let shift = 0n;
+    let pos = offset;
+
+    while (pos < bytes.length) {
+      const byte = bytes[pos++];
+      value |= BigInt(byte & 0x7f) << shift;
+      if ((byte & 0x80) === 0) {
+        return { value, offset: pos };
+      }
+      shift += 7n;
+    }
+
+    throw new Error("爱奇艺弹幕 protobuf varint 不完整");
+  }
+
+  _getIqiyiProtoString(fields, number) {
+    return fields.find(field => field.number === number)?.value || "";
   }
 
   formatComments(comments) {
@@ -826,8 +1194,9 @@ export default class IqiyiSource extends BaseSource {
       };
       content.timepoint = parseFloat(item["showTime"]);
       content.color = parseInt(item["color"], 16);
-      content.content = item["content"];
+      content.content = decodeHtmlEntities(item["content"]);
       content.size = 25;
+      content.like = item["like"];
       return content;
     });
   }
